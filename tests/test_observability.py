@@ -20,18 +20,44 @@ freely.
 """
 
 import pytest
+import json
+import logging
+
+from fastapi.testclient import TestClient
+
+from api.main import app
+from api.observability import requests_total
 
 
-def test_one():
-    # TODO: write a meaningful test of your observability layer here.
-    pytest.fail("Not implemented -- write your test here")
+def test_request_id_header_present():
+    client = TestClient(app)
+    resp = client.get("/readyz")
+    req_id = resp.headers.get("x-request-id")
+    assert req_id is not None
+    assert len(req_id) >= 8
 
 
-def test_two():
-    # TODO: write a meaningful test of your observability layer here.
-    pytest.fail("Not implemented -- write your test here")
+def test_requests_total_increments(caplog=None):
+    client = TestClient(app)
+    resp = client.get("/readyz")
+    status = str(resp.status_code)
+    metrics_text = client.get("/metrics").text
+    assert f'requests_total{{path="/readyz",status="{status}"}}' in metrics_text
 
+def test_log_request_id_matches_header(caplog):
+    caplog.set_level(logging.INFO, logger="m11.api")
+    client = TestClient(app)
+    resp = client.get("/readyz")
+    header_id = resp.headers.get("x-request-id")
 
-def test_three():
-    # TODO: write a meaningful test of your observability layer here.
-    pytest.fail("Not implemented -- write your test here")
+    matched = False
+    for record in caplog.records:
+        try:
+            payload = json.loads(record.getMessage())
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if payload.get("request_id") == header_id:
+            matched = True
+            break
+
+    assert matched

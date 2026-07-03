@@ -77,3 +77,136 @@ Methodology pointers:
 #     pair, observe the latency histogram, decrement inflight_requests.
 #
 #   Do not include high-cardinality labels (no user id, no query string).
+
+
+
+"""Observability layer for the M10 backend."""
+
+import json
+import logging
+import time
+import uuid
+from contextvars import ContextVar
+
+from prometheus_client import Counter, Histogram, Gauge
+
+logger = logging.getLogger("m11.api")
+
+# --- Metric declarations (module scope) ---------------------------------
+
+requests_total = Counter(
+    "requests_total",
+    "Total HTTP requests",
+    ["path", "status"],
+)
+
+request_latency_seconds = Histogram(
+    "request_latency_seconds",
+    "Request latency in seconds",
+    ["path"],
+    # default Prometheus buckets
+)
+
+inflight_requests = Gauge(
+    "inflight_requests",
+    "Number of requests currently being processed",
+)
+
+# --- Shared context --------------------------------------------------------
+
+request_id_var: ContextVar[str] = ContextVar("request_id", default="")
+
+
+def _get_path(scope) -> str:
+    return scope.get("path", "unknown")
+
+
+class RequestIdMiddleware:
+    """Outermost middleware: generates a request id, exposes it via
+    request_id_var, and stamps X-Request-ID on the response."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        req_id = uuid.uuid4().hex
+        token = request_id_var.set(req_id)
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                headers = message.setdefault("headers", [])
+                headers.append((b"x-request-id", req_id.encode()))
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            request_id_var.reset(token)
+
+
+class StructuredLoggingMiddleware:
+    """Middle middleware: emits one JSON log line per response."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        start = time.perf_counter()
+        status_holder = {"status": None}
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                status_holder["status"] = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            latency_ms = (time.perf_counter() - start) * 1000
+            log_line = {
+                "request_id": request_id_var.get(),
+                "path": _get_path(scope),
+                "status": status_holder["status"],
+                "latency_ms": round(latency_ms, 2),
+                "ts": time.time(),
+                "level": "INFO",
+            }
+            logger.info(json.dumps(log_line))
+
+
+class MetricsMiddleware:
+    """Innermost middleware: increments counter/histogram/gauge."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = _get_path(scope)
+        status_holder = {"status": 500}
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                status_holder["status"] = message["status"]
+            await send(message)
+
+        inflight_requests.inc()
+        start = time.perf_counter()
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            elapsed = time.perf_counter() - start
+            inflight_requests.dec()
+            requests_total.labels(path=path, status=str(status_holder["status"])).inc()
+            request_latency_seconds.labels(path=path).observe(elapsed)
